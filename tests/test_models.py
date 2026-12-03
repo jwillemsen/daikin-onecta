@@ -2,12 +2,13 @@
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 from syrupy.assertion import SnapshotAssertion
 from syrupy.extensions.single_file import SingleFileAmberSnapshotExtension
 
-from daikin_onecta import GatewayDevice
+from daikin_onecta import GatewayDevice, models
 from daikin_onecta.models import (
     AirPurification,
     Characteristic,
@@ -15,6 +16,10 @@ from daikin_onecta.models import (
     DomesticHotWater,
     EnergyAggregate,
     EnergyData,
+    FanDirectionAxis,
+    FanDirectionMode,
+    FanSpeed,
+    FanSpeedMode,
     Firmware,
     FirmwareOffer,
     ManagementPoint,
@@ -172,6 +177,39 @@ def test_schedule_tree_and_cache_update() -> None:
     assert not state.apply_selection("missing", "scheduleHeatingRT1", enabled=True)
 
 
+def test_schedule_preserves_raw_schedule_definitions() -> None:
+    """Preserve schedule actions and metadata alongside the typed selection view."""
+    raw_schedules = {
+        "0": {
+            "name": {"value": "Weekday", "settable": True, "maxLength": 32},
+            "meta": {"isReadOnly": False, "actionPeriods": ["monday"]},
+            "actions": {"monday": {"06:30:00": {"operationMode": "heating", "roomTemperature": 20}}},
+            "settable": True,
+        }
+    }
+    schedule = Schedule.from_dict(
+        {
+            "modes": {
+                "heating": {
+                    "currentSchedule": {"value": "0", "values": ["0"]},
+                    "schedules": raw_schedules,
+                }
+            }
+        }
+    )
+
+    heating = schedule.modes["heating"]
+    assert heating.raw_schedules == raw_schedules
+    assert heating.schedules["0"].name is not None
+    assert not hasattr(heating.schedules["0"], "actions")
+
+    restored = Schedule.from_dict(schedule.to_dict())
+    restored_heating = restored.modes["heating"]
+    assert restored_heating.raw_schedules == raw_schedules
+    assert restored_heating.schedules["0"].name is not None
+    assert restored_heating.schedules["0"].name.value == "Weekday"
+
+
 def test_schedule_selections_ignore_invalid_data() -> None:
     """Ignore malformed schedule modes and invalid schedule identifiers."""
     schedule = Schedule.from_dict(
@@ -309,6 +347,98 @@ def test_fixed_fan_direction_model() -> None:
     assert vertical.modes is not None
     fixed = vertical.modes["fixed"]
     assert (fixed.value, fixed.min_value, fixed.max_value, fixed.step_value, fixed.settable) == (2, 1, 5, 1, True)
+    assert all(type(value) is int for value in (fixed.value, fixed.min_value, fixed.max_value, fixed.step_value))
+
+    assert cooling.fan_speed is not None
+    assert cooling.fan_speed.modes is not None
+    fixed_speed = cooling.fan_speed.modes["fixed"]
+    assert all(
+        type(value) is int
+        for value in (
+            fixed_speed.value,
+            fixed_speed.min_value,
+            fixed_speed.max_value,
+            fixed_speed.step_value,
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "mode_type",
+    [pytest.param(FanSpeedMode, id="speed"), pytest.param(FanDirectionMode, id="direction")],
+)
+def test_fixed_mode_normalizes_whole_json_numbers(
+    mode_type: type[FanSpeedMode] | type[FanDirectionMode],
+) -> None:
+    """Normalize whole-valued JSON floats to integers in fixed-mode metadata."""
+    mode = mode_type.from_dict({"value": 2.0, "minValue": 1.0, "maxValue": 5.0, "stepValue": 1.0})
+
+    assert (mode.value, mode.min_value, mode.max_value, mode.step_value) == (2, 1, 5, 1)
+    assert all(type(value) is int for value in (mode.value, mode.min_value, mode.max_value, mode.step_value))
+
+
+@pytest.mark.parametrize(
+    ("mode_type", "field"),
+    [
+        pytest.param(mode_type, field, id=f"{mode_name}-{field}")
+        for mode_type, mode_name in (
+            (FanSpeedMode, "speed"),
+            (FanDirectionMode, "direction"),
+        )
+        for field in ("value", "minValue", "maxValue", "stepValue")
+    ],
+)
+def test_fixed_mode_rejects_fractional_json_numbers(
+    mode_type: type[FanSpeedMode] | type[FanDirectionMode], field: str
+) -> None:
+    """Reject fractional fixed-mode numbers rather than silently truncating them."""
+    data = {"value": 2, "minValue": 1, "maxValue": 5, "stepValue": 1}
+    data[field] = 2.5
+
+    with pytest.raises(ValueError, match=f"{field} must be an integer"):
+        mode_type.from_dict(data)
+
+
+@pytest.mark.parametrize(
+    ("control_type", "control_name"),
+    [
+        pytest.param(FanSpeed, "fan speed", id="speed"),
+        pytest.param(FanDirectionAxis, "fan direction", id="direction"),
+    ],
+)
+def test_control_ignores_malformed_fixed_mode(
+    control_type: type[FanSpeed] | type[FanDirectionAxis],
+    control_name: str,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Drop one malformed fixed mode while preserving valid control modes."""
+    monkeypatch.setattr(models, "_WARNED_MALFORMED_FIXED_MODES", set())
+    data = {
+        "currentMode": {"value": "auto", "settable": True},
+        "modes": {"fixed": {"value": 2.5}, "quiet": {"value": 3}},
+    }
+    control = control_type.from_dict(data)
+    repeated_control = control_type.from_dict(data)
+
+    assert control.modes is not None
+    assert "fixed" not in control.modes
+    assert control.modes["quiet"].value == 3
+    assert repeated_control.modes == control.modes
+    assert caplog.messages == [f"Ignoring malformed fixed {control_name} mode fixed (invalid value)"]
+
+
+@pytest.mark.parametrize(
+    "mode_type",
+    [pytest.param(FanSpeedMode, id="speed"), pytest.param(FanDirectionMode, id="direction")],
+)
+def test_fixed_mode_allows_missing_optional_range_values(
+    mode_type: type[FanSpeedMode] | type[FanDirectionMode],
+) -> None:
+    """Allow fixed modes that omit optional range metadata."""
+    mode = mode_type.from_dict({"value": 2})
+
+    assert (mode.value, mode.min_value, mode.max_value, mode.step_value) == (2, None, None, None)
 
 
 def test_climate_control_view() -> None:
@@ -713,6 +843,29 @@ def test_gateway_display_name_falls_back_to_model() -> None:
     )
 
     assert device.display_name == "Daikin Model"
+
+
+@pytest.mark.parametrize(
+    ("cloud_connection", "available"),
+    [
+        ({}, False),
+        ({"isCloudConnectionUp": None}, False),
+        ({"isCloudConnectionUp": {"value": False}}, False),
+        ({"isCloudConnectionUp": {"value": True}}, True),
+    ],
+)
+def test_gateway_availability(cloud_connection: dict[str, Any], available: bool) -> None:
+    """Treat a gateway without a reported cloud connection as offline."""
+    device = GatewayDevice.from_dict(
+        {
+            "id": "gateway-1",
+            "deviceModel": "Daikin Model",
+            "managementPoints": [],
+            **cloud_connection,
+        }
+    )
+
+    assert device.available is available
 
 
 def test_air_purification_view() -> None:

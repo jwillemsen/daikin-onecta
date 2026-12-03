@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from typing import Any
 
 from mashumaro import DataClassDictMixin
 from mashumaro.config import BaseConfig
+
+_LOGGER = logging.getLogger(__name__)
+_WARNED_MALFORMED_FIXED_MODES: set[tuple[str, str, str]] = set()
 
 
 class OnectaModel(DataClassDictMixin):
@@ -171,6 +175,7 @@ class ScheduleMode(OnectaModel):
     current_schedule: Characteristic[str] | None = None
     enabled: Characteristic[bool] | None = None
     schedules: dict[str, ScheduleDefinition] = field(default_factory=dict)
+    raw_schedules: dict[str, Any] = field(default_factory=dict, repr=False)
 
     class Config(OnectaModel.Config):
         """Mashumaro configuration."""
@@ -221,7 +226,7 @@ class Schedule(OnectaModel):
         for mode_name, mode_data in modes.items():
             if not isinstance(mode_name, str) or not isinstance(mode_data, dict):
                 continue
-            current = mode_data.get("currentSchedule")
+            current = mode_data.get("currentSchedule", mode_data.get("current_schedule"))
             if not isinstance(current, dict):
                 continue
             selected = current.get("value")
@@ -235,6 +240,11 @@ class Schedule(OnectaModel):
             if isinstance(enabled := mode_data.get("enabled"), dict) and isinstance(enabled.get("value"), bool):
                 mode["enabled"] = enabled
             if isinstance(schedules := mode_data.get("schedules"), dict):
+                # Keep the complete API schedule definitions for callers that
+                # need to export, edit, and replace schedules. The typed view
+                # below intentionally remains limited to schedule selection.
+                raw_schedules = mode_data.get("raw_schedules")
+                mode["raw_schedules"] = raw_schedules if isinstance(raw_schedules, dict) else schedules
                 typed_schedules: dict[str, dict[str, Any]] = {}
                 for schedule_id, schedule_data in schedules.items():
                     if not isinstance(schedule_id, str) or not isinstance(schedule_data, dict):
@@ -341,14 +351,14 @@ class SensoryData(OnectaModel):
 
 
 @dataclass(slots=True)
-class FanSpeedMode(OnectaModel):
-    """Numeric fan-speed mode."""
+class _IntegerFixedMode(OnectaModel):
+    """Integer fixed fan mode with optional range metadata."""
 
-    value: int | float
+    value: int
     settable: bool = False
-    min_value: int | float | None = None
-    max_value: int | float | None = None
-    step_value: int | float | None = None
+    min_value: int | None = None
+    max_value: int | None = None
+    step_value: int | None = None
 
     class Config(OnectaModel.Config):
         """Mashumaro configuration."""
@@ -358,6 +368,63 @@ class FanSpeedMode(OnectaModel):
             "max_value": "maxValue",
             "step_value": "stepValue",
         }
+
+    @classmethod
+    def __pre_deserialize__(cls, data: dict[str, Any]) -> dict[str, Any]:
+        """Reject fractional fixed-mode values instead of truncating them."""
+        if invalid_field := _invalid_integer_fixed_mode_field(data):
+            raise ValueError(f"{invalid_field} must be an integer")
+        return data
+
+
+@dataclass(slots=True)
+class FanSpeedMode(_IntegerFixedMode):
+    """Integer fan-speed mode."""
+
+
+def _without_invalid_integer_modes(data: dict[str, Any], *, control: str) -> dict[str, Any]:
+    """Ignore malformed fixed-mode entries without rejecting their device."""
+    data = dict(data)
+    modes = data.get("modes")
+    if not isinstance(modes, dict):
+        return data
+
+    valid_modes: dict[str, Any] = {}
+    for name, mode in modes.items():
+        mode_name = str(name)
+        invalid_field = _invalid_integer_fixed_mode_field(mode) if isinstance(mode, dict) else None
+        if isinstance(mode, dict) and invalid_field is None:
+            valid_modes[name] = mode
+            continue
+
+        warning_key = (control, mode_name, invalid_field or "definition")
+        if warning_key not in _WARNED_MALFORMED_FIXED_MODES:
+            _WARNED_MALFORMED_FIXED_MODES.add(warning_key)
+            _LOGGER.warning(
+                "Ignoring malformed fixed %s mode %s (invalid %s)",
+                control,
+                mode_name,
+                invalid_field or "definition",
+            )
+    data["modes"] = valid_modes
+    return data
+
+
+def _invalid_integer_fixed_mode_field(data: dict[str, Any]) -> str | None:
+    """Return the first fixed-mode field that is not a whole number."""
+    for key in ("value", "minValue", "maxValue", "stepValue"):
+        value = data.get(key)
+        if key == "value" and value is None:
+            return key
+        if value is None:
+            continue
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int | float)
+            or (isinstance(value, float) and not value.is_integer())
+        ):
+            return key
+    return None
 
 
 @dataclass(slots=True)
@@ -372,25 +439,15 @@ class FanSpeed(OnectaModel):
 
         aliases = {"current_mode": "currentMode"}
 
+    @classmethod
+    def __pre_deserialize__(cls, data: dict[str, Any]) -> dict[str, Any]:
+        """Ignore malformed fixed-speed entries without rejecting the device."""
+        return _without_invalid_integer_modes(data, control="fan speed")
+
 
 @dataclass(slots=True)
-class FanDirectionMode(OnectaModel):
-    """Numeric louvre position for a fan direction mode."""
-
-    value: int | float
-    settable: bool = False
-    min_value: int | float | None = None
-    max_value: int | float | None = None
-    step_value: int | float | None = None
-
-    class Config(OnectaModel.Config):
-        """Mashumaro configuration."""
-
-        aliases = {
-            "min_value": "minValue",
-            "max_value": "maxValue",
-            "step_value": "stepValue",
-        }
+class FanDirectionMode(_IntegerFixedMode):
+    """Integer louvre position for a fan direction mode."""
 
 
 @dataclass(slots=True)
@@ -404,6 +461,11 @@ class FanDirectionAxis(OnectaModel):
         """Mashumaro configuration."""
 
         aliases = {"current_mode": "currentMode"}
+
+    @classmethod
+    def __pre_deserialize__(cls, data: dict[str, Any]) -> dict[str, Any]:
+        """Ignore malformed fixed-direction entries without rejecting the device."""
+        return _without_invalid_integer_modes(data, control="fan direction")
 
 
 @dataclass(slots=True)
@@ -1085,7 +1147,7 @@ class GatewayDevice(OnectaModel):
 
     id: str
     device_model: str
-    cloud_connection: Characteristic[bool]
+    cloud_connection: Characteristic[bool] | None = None
     management_points: list[ManagementPoint] = field(default_factory=list)
     device_type: str | None = None
     embedded_id: str | None = None
@@ -1144,5 +1206,8 @@ class GatewayDevice(OnectaModel):
 
     @property
     def available(self) -> bool:
-        """Return whether the gateway is connected to the Daikin cloud."""
-        return self.cloud_connection.value
+        """Return whether the gateway is connected to the Daikin cloud.
+
+        Daikin can omit the connection state, which is treated as offline.
+        """
+        return self.cloud_connection is not None and self.cloud_connection.value
