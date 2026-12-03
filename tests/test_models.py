@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 from syrupy.assertion import SnapshotAssertion
@@ -842,6 +843,29 @@ def test_gateway_display_name_falls_back_to_model() -> None:
     )
 
     assert device.display_name == "Daikin Model"
+
+
+@pytest.mark.parametrize(
+    ("cloud_connection", "available"),
+    [
+        ({}, False),
+        ({"isCloudConnectionUp": None}, False),
+        ({"isCloudConnectionUp": {"value": False}}, False),
+        ({"isCloudConnectionUp": {"value": True}}, True),
+    ],
+)
+def test_gateway_availability(cloud_connection: dict[str, Any], available: bool) -> None:
+    """Treat a gateway without a reported cloud connection as offline."""
+    device = GatewayDevice.from_dict(
+        {
+            "id": "gateway-1",
+            "deviceModel": "Daikin Model",
+            "managementPoints": [],
+            **cloud_connection,
+        }
+    )
+
+    assert device.available is available
 
 
 def test_air_purification_view() -> None:

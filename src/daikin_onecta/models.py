@@ -1147,7 +1147,7 @@ class GatewayDevice(OnectaModel):
 
     id: str
     device_model: str
-    cloud_connection: Characteristic[bool]
+    cloud_connection: Characteristic[bool] | None = None
     management_points: list[ManagementPoint] = field(default_factory=list)
     device_type: str | None = None
     embedded_id: str | None = None
@@ -1206,5 +1206,8 @@ class GatewayDevice(OnectaModel):
 
     @property
     def available(self) -> bool:
-        """Return whether the gateway is connected to the Daikin cloud."""
-        return self.cloud_connection.value
+        """Return whether the gateway is connected to the Daikin cloud.
+
+        Daikin can omit the connection state, which is treated as offline.
+        """
+        return self.cloud_connection is not None and self.cloud_connection.value
