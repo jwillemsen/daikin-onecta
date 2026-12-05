@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from typing import Any
 
 from mashumaro import DataClassDictMixin
 from mashumaro.config import BaseConfig
+
+from .exceptions import ScheduleValidationError, ScheduleValidationReason
 
 _LOGGER = logging.getLogger(__name__)
 _WARNED_MALFORMED_FIXED_MODES: set[tuple[str, str, str]] = set()
@@ -194,6 +198,49 @@ class ScheduleMode(OnectaModel):
 
         aliases = {"current_schedule": "currentSchedule"}
 
+    def validate_replacement(self, mode: str, schedules: Any) -> None:
+        """Check schedules that would replace every schedule of this mode.
+
+        Daikin replaces the whole mode, so every schedule ID must be present.
+        Read-only schedules must be unchanged, every schedule needs its
+        actions, and when the mode lists its action types each action may only
+        set those. Raises ScheduleValidationError otherwise.
+        """
+        if not isinstance(schedules, Mapping) or any(
+            not isinstance(definition, Mapping) for definition in schedules.values()
+        ):
+            raise ScheduleValidationError(ScheduleValidationReason.INVALID, mode=mode)
+        for schedule_id in schedules:
+            if schedule_id not in self.schedules:
+                raise ScheduleValidationError(ScheduleValidationReason.INVALID, mode=mode, schedule_id=str(schedule_id))
+        for schedule_id, definition in self.schedules.items():
+            if schedule_id not in schedules:
+                raise ScheduleValidationError(ScheduleValidationReason.INCOMPLETE, mode=mode, schedule_id=schedule_id)
+            if definition.read_only and schedules[schedule_id] != self.raw_schedules.get(schedule_id):
+                raise ScheduleValidationError(ScheduleValidationReason.READ_ONLY, mode=mode, schedule_id=schedule_id)
+        for schedule_id, definition in schedules.items():
+            self._validate_actions(mode, schedule_id, definition.get("actions"))
+
+    def _validate_actions(self, mode: str, schedule_id: str, actions: Any) -> None:
+        """Check the day, time and action structure and the action types."""
+        if not isinstance(actions, Mapping) or any(
+            not isinstance(moments, Mapping) or any(not isinstance(action, Mapping) for action in moments.values())
+            for moments in actions.values()
+        ):
+            raise ScheduleValidationError(ScheduleValidationReason.INVALID, mode=mode, schedule_id=schedule_id)
+        if self.action_types is None:
+            return
+        for moments in actions.values():
+            for action in moments.values():
+                for action_type in action:
+                    if action_type not in self.action_types:
+                        raise ScheduleValidationError(
+                            ScheduleValidationReason.UNSUPPORTED_ACTION,
+                            mode=mode,
+                            schedule_id=schedule_id,
+                            action_type=str(action_type),
+                        )
+
 
 @dataclass(slots=True)
 class ScheduleSelection(OnectaModel):
@@ -314,6 +361,24 @@ class Schedule(OnectaModel):
         schedule_mode.current_schedule.value = schedule_id
         if schedule_mode.enabled is not None:
             schedule_mode.enabled.value = enabled
+        return True
+
+    def validate_replacement(self, replacement: Any) -> None:
+        """Check schedules per mode that would replace the current ones."""
+        if not isinstance(replacement, Mapping):
+            raise ScheduleValidationError(ScheduleValidationReason.INVALID)
+        for mode, schedules in replacement.items():
+            schedule_mode = self.modes.get(mode)
+            if schedule_mode is None:
+                raise ScheduleValidationError(ScheduleValidationReason.INVALID, mode=str(mode))
+            schedule_mode.validate_replacement(mode, schedules)
+
+    def apply_replacement(self, mode: str, schedules: Mapping[str, Any]) -> bool:
+        """Apply a successful schedule replacement to the local model."""
+        schedule_mode = self.modes.get(mode)
+        if schedule_mode is None:
+            return False
+        schedule_mode.raw_schedules = deepcopy(dict(schedules))
         return True
 
 
@@ -1164,6 +1229,31 @@ class ScheduleState:
         """Apply a successful schedule-selection command to the local state."""
         schedule = self.management_point.schedule
         return schedule.value.apply_selection(mode, schedule_id, enabled=enabled) if schedule is not None else False
+
+    @property
+    def schedule_data(self) -> dict[str, dict[str, Any]]:
+        """Return a copy of the full schedule definitions, keyed by mode."""
+        schedule = self.management_point.schedule
+        if schedule is None:
+            return {}
+        return {mode: deepcopy(mode_data.raw_schedules) for mode, mode_data in schedule.value.modes.items()}
+
+    def validate_replacement(self, replacement: Any) -> None:
+        """Check schedules per mode before replacing them with ScheduleClient.
+
+        Raises ScheduleValidationError when the point has no schedule, the
+        schedule cannot be changed, or the data would be refused or would
+        delete schedules.
+        """
+        schedule = self.management_point.schedule
+        if schedule is None or not schedule.settable:
+            raise ScheduleValidationError(ScheduleValidationReason.UNAVAILABLE)
+        schedule.value.validate_replacement(replacement)
+
+    def apply_replacement(self, mode: str, schedules: Mapping[str, Any]) -> bool:
+        """Apply a successful schedule replacement to the local state."""
+        schedule = self.management_point.schedule
+        return schedule.value.apply_replacement(mode, schedules) if schedule is not None else False
 
 
 @dataclass(frozen=True, slots=True)

@@ -1,0 +1,231 @@
+"""Tests for validating and applying a schedule replacement."""
+
+import json
+from copy import deepcopy
+from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock
+
+import pytest
+
+from daikin_onecta import (
+    GatewayDevice,
+    ScheduleClient,
+    ScheduleValidationError,
+    ScheduleValidationReason,
+)
+from daikin_onecta.models import ManagementPoint, ScheduleState
+
+FIXTURES = Path(__file__).parent / "fixtures"
+
+
+def _all_points_with_schedule() -> list[tuple[str, ManagementPoint]]:
+    """Return every management point with a schedule in the fixtures."""
+    points = []
+    for path in sorted(FIXTURES.glob("*.json")):
+        data = json.loads(path.read_text())
+        if not isinstance(data, list):
+            continue
+        for device in data:
+            if "managementPoints" not in device:
+                continue
+            for point in GatewayDevice.from_dict(device).management_points:
+                if point.schedule is not None:
+                    points.append((f"{path.stem}:{point.embedded_id}", point))
+    return points
+
+
+def _point(fixture: str, point_type: str) -> ManagementPoint:
+    """Return the first management point of a type with a schedule."""
+    return next(
+        point
+        for name, point in _all_points_with_schedule()
+        if name.startswith(f"{fixture}:") and point.management_point_type == point_type
+    )
+
+
+def _state(fixture: str, point_type: str) -> ScheduleState:
+    """Return the schedule state of the first matching management point."""
+    state = _point(fixture, point_type).schedule_state
+    assert state is not None
+    return state
+
+
+def _refusal(state: ScheduleState, replacement: Any) -> ScheduleValidationError:
+    """Return the error raised for a refused replacement."""
+    with pytest.raises(ScheduleValidationError) as err:
+        state.validate_replacement(replacement)
+    return err.value
+
+
+@pytest.mark.parametrize(("name", "point"), _all_points_with_schedule(), ids=lambda value: str(value)[:40])
+def test_unchanged_schedules_pass(name: str, point: ManagementPoint) -> None:
+    """Accept the schedules of every fixture written back unchanged."""
+    state = point.schedule_state
+    assert state is not None
+    assert point.schedule is not None
+    if not point.schedule.settable:
+        assert _refusal(state, state.schedule_data).reason is ScheduleValidationReason.UNAVAILABLE
+        return
+
+    state.validate_replacement(state.schedule_data)
+
+
+def test_schedule_data_is_a_copy() -> None:
+    """Return schedule data that can be edited without touching the model."""
+    state = _state("mc80z", "domesticHotWaterTank")
+    data = state.schedule_data
+    data["heating"]["0"]["actions"] = {"monday": {}}
+
+    assert state.schedule_data["heating"]["0"]["actions"] != {"monday": {}}
+
+
+def test_unavailable_without_settable_schedule() -> None:
+    """Refuse a replacement when Daikin reports the schedule as not settable."""
+    state = _state("holidaymode", "climateControl")
+
+    assert _refusal(state, state.schedule_data).reason is ScheduleValidationReason.UNAVAILABLE
+
+
+def test_unavailable_without_schedule() -> None:
+    """Refuse a replacement for a management point without a schedule."""
+    point = _point("mc80z", "domesticHotWaterTank")
+    point.schedule = None
+
+    assert _refusal(ScheduleState(point), {}).reason is ScheduleValidationReason.UNAVAILABLE
+
+
+@pytest.mark.parametrize(
+    "replacement",
+    [
+        "invalid",
+        {"cooling": {}},
+        {"heating": "invalid"},
+        {"heating": {"0": "invalid"}},
+        {"heating": {"0": {"actions": {}}, "1": {"actions": {}}}},
+    ],
+)
+def test_invalid_modes_and_ids(replacement: Any) -> None:
+    """Refuse unknown modes, unknown schedule IDs and malformed data."""
+    state = _state("mc80z", "domesticHotWaterTank")
+
+    assert _refusal(state, replacement).reason is ScheduleValidationReason.INVALID
+
+
+@pytest.mark.parametrize(
+    "actions",
+    [None, "invalid", {"monday": "invalid"}, {"monday": {"07:00:00": "invalid"}}],
+)
+def test_invalid_actions(actions: Any) -> None:
+    """Refuse a schedule without actions or with malformed actions."""
+    state = _state("mc80z", "domesticHotWaterTank")
+    schedules = state.schedule_data["heating"]
+    if actions is None:
+        del schedules["0"]["actions"]
+    else:
+        schedules["0"]["actions"] = actions
+
+    error = _refusal(state, {"heating": schedules})
+
+    assert error.reason is ScheduleValidationReason.INVALID
+    assert (error.mode, error.schedule_id) == ("heating", "0")
+
+
+def test_empty_actions_are_accepted() -> None:
+    """Accept an empty actions mapping, Daikin's form for an empty schedule."""
+    state = _state("mc80z", "domesticHotWaterTank")
+    schedules = state.schedule_data["heating"]
+    schedules["0"]["actions"] = {}
+
+    state.validate_replacement({"heating": schedules})
+
+
+def test_incomplete_mode() -> None:
+    """Refuse a mode with a schedule left out, which Daikin would delete."""
+    state = _state("mc80z", "climateControl")
+    schedules = state.schedule_data["any"]
+    del schedules["1"]
+
+    error = _refusal(state, {"any": schedules})
+
+    assert error.reason is ScheduleValidationReason.INCOMPLETE
+    assert error.schedule_id == "1"
+
+
+def test_read_only_schedule_must_be_unchanged() -> None:
+    """Refuse a change to a schedule that Daikin marks read-only."""
+    state = _state("gas", "climateControl")
+    schedules = state.schedule_data["heating"]
+    state.validate_replacement({"heating": schedules})
+    schedules["2"]["actions"] = {"monday": {"07:00:00": {"roomTemperature": 20}}}
+
+    error = _refusal(state, {"heating": schedules})
+
+    assert error.reason is ScheduleValidationReason.READ_ONLY
+    assert error.schedule_id == "2"
+
+
+def test_unsupported_action_type() -> None:
+    """Refuse an action type that the mode does not list."""
+    state = _state("mc80z", "climateControl")
+    schedules = state.schedule_data["any"]
+    schedules["0"]["actions"] = {"monday": {"07:00:00": {"operationMode": "heating"}}}
+
+    error = _refusal(state, {"any": schedules})
+
+    assert error.reason is ScheduleValidationReason.UNSUPPORTED_ACTION
+    assert error.action_type == "operationMode"
+    assert "action type operationMode" in str(error)
+
+
+def test_any_action_type_without_listed_types() -> None:
+    """Leave action types to Daikin when the mode does not list them."""
+    state = _state("mc80z", "domesticHotWaterTank")
+    point = state.management_point
+    assert point.schedule is not None
+    point.schedule.value.modes["heating"].action_types = None
+    schedules = state.schedule_data["heating"]
+    schedules["0"]["actions"] = {"monday": {"07:00:00": {"newActionType": 1}}}
+
+    state.validate_replacement({"heating": schedules})
+
+
+def test_apply_replacement_updates_a_copy() -> None:
+    """Apply a successful replacement to the cached schedule definitions."""
+    state = _state("mc80z", "domesticHotWaterTank")
+    schedules = state.schedule_data["heating"]
+    schedules["0"]["actions"] = {"monday": {"07:00:00": {"domesticHotWaterTemperature": 50}}}
+    expected = deepcopy(schedules)
+
+    assert state.apply_replacement("heating", schedules)
+    schedules["0"]["actions"] = {}
+
+    assert state.schedule_data["heating"] == expected
+    assert not state.apply_replacement("cooling", schedules)
+
+
+def test_apply_replacement_without_schedule() -> None:
+    """Report that nothing was applied without a schedule."""
+    point = _point("mc80z", "domesticHotWaterTank")
+    point.schedule = None
+    state = ScheduleState(point)
+
+    assert state.schedule_data == {}
+    assert not state.apply_replacement("heating", {})
+
+
+@pytest.mark.asyncio
+async def test_replace_schedules_command() -> None:
+    """Replace every schedule of a mode with Daikin's schedule PUT."""
+    client = AsyncMock()
+    schedule = ScheduleClient(client, "gateway-1", "domesticHotWaterTank")
+    schedules = {"0": {"actions": {}}}
+
+    await schedule.replace_schedules("heating", schedules)
+
+    client.put_management_point.assert_awaited_once_with(
+        "gateway-1",
+        "domesticHotWaterTank",
+        "schedule/heating/schedules",
+        schedules,
+    )
