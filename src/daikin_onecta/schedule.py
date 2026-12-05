@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .client import OnectaClient
@@ -35,4 +36,18 @@ class ScheduleClient:
             self._management_point_id,
             f"schedule/{mode}/current",
             {"scheduleId": schedule_id, "enabled": enabled},
+        )
+
+    async def replace_schedules(self, mode: str, schedules: Mapping[str, Any]) -> None:
+        """Replace every schedule of an operation mode.
+
+        Daikin replaces the whole mode, so pass every schedule ID with its full
+        definition. Check the data first with ScheduleState.validate_replacement
+        and apply it afterwards with ScheduleState.apply_replacement.
+        """
+        await self._client.put_management_point(
+            self._gateway_id,
+            self._management_point_id,
+            f"schedule/{mode}/schedules",
+            dict(schedules),
         )

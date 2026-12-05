@@ -14,6 +14,8 @@ from .exceptions import (
     OnectaRateLimitError,
     OnectaRequestError,
     OnectaResponseError,
+    ScheduleValidationError,
+    ScheduleValidationReason,
 )
 from .firmware import FirmwareClient
 from .management_point import ManagementPointClient
@@ -70,6 +72,8 @@ __all__ = [
     "ScheduleMode",
     "ScheduleSelection",
     "ScheduleState",
+    "ScheduleValidationError",
+    "ScheduleValidationReason",
     "Site",
     "SiteLocation",
     "SiteUser",
