@@ -171,6 +171,25 @@ class ScheduleOption(OnectaModel):
     name: str
 
 
+def _typed_schedule_definitions(schedules: Mapping[Any, Any]) -> dict[str, dict[str, Any]]:
+    """Return the typed view of raw schedule definitions, keyed by schedule ID."""
+    typed_schedules: dict[str, dict[str, Any]] = {}
+    for schedule_id, schedule_data in schedules.items():
+        if not isinstance(schedule_id, str) or not isinstance(schedule_data, Mapping):
+            continue
+        schedule: dict[str, Any] = {"settable": bool(schedule_data.get("settable", False))}
+        schedule_meta = schedule_data.get("meta")
+        read_only = (
+            schedule_meta.get("isReadOnly") if isinstance(schedule_meta, Mapping) else schedule_data.get("read_only")
+        )
+        schedule["read_only"] = read_only is True
+        schedule_name = schedule_data.get("name")
+        if isinstance(schedule_name, Mapping) and isinstance(schedule_name.get("value"), str):
+            schedule["name"] = dict(schedule_name)
+        typed_schedules[schedule_id] = schedule
+    return typed_schedules
+
+
 @dataclass(slots=True)
 class ScheduleDefinition(OnectaModel):
     """One named schedule available for a schedule mode."""
@@ -206,6 +225,12 @@ class ScheduleMode(OnectaModel):
         actions, and when the mode lists its action types each action may only
         set those. Raises ScheduleValidationError otherwise.
         """
+        # Daikin replaces the whole mode, so every advertised schedule needs a
+        # definition the caller could have passed back.
+        advertised = self.current_schedule.values or [] if self.current_schedule is not None else []
+        for schedule_id in advertised:
+            if schedule_id not in self.schedules:
+                raise ScheduleValidationError(ScheduleValidationReason.UNAVAILABLE, mode=mode, schedule_id=schedule_id)
         if not isinstance(schedules, Mapping) or any(
             not isinstance(definition, Mapping) for definition in schedules.values()
         ):
@@ -308,23 +333,7 @@ class Schedule(OnectaModel):
                 # below intentionally remains limited to schedule selection.
                 raw_schedules = mode_data.get("raw_schedules")
                 mode["raw_schedules"] = raw_schedules if isinstance(raw_schedules, dict) else schedules
-                typed_schedules: dict[str, dict[str, Any]] = {}
-                for schedule_id, schedule_data in schedules.items():
-                    if not isinstance(schedule_id, str) or not isinstance(schedule_data, dict):
-                        continue
-                    schedule: dict[str, Any] = {"settable": bool(schedule_data.get("settable", False))}
-                    schedule_meta = schedule_data.get("meta")
-                    read_only = (
-                        schedule_meta.get("isReadOnly")
-                        if isinstance(schedule_meta, dict)
-                        else schedule_data.get("read_only")
-                    )
-                    schedule["read_only"] = read_only is True
-                    schedule_name = schedule_data.get("name")
-                    if isinstance(schedule_name, dict) and isinstance(schedule_name.get("value"), str):
-                        schedule["name"] = schedule_name
-                    typed_schedules[schedule_id] = schedule
-                mode["schedules"] = typed_schedules
+                mode["schedules"] = _typed_schedule_definitions(schedules)
             valid_modes[mode_name] = mode
         data["modes"] = valid_modes
         return data
@@ -379,6 +388,12 @@ class Schedule(OnectaModel):
         if schedule_mode is None:
             return False
         schedule_mode.raw_schedules = deepcopy(dict(schedules))
+        # Keep the typed view, and so the selection names, in step with the
+        # replaced definitions.
+        schedule_mode.schedules = {
+            schedule_id: ScheduleDefinition.from_dict(definition)
+            for schedule_id, definition in _typed_schedule_definitions(schedule_mode.raw_schedules).items()
+        }
         return True
 
 

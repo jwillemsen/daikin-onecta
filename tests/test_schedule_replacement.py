@@ -14,7 +14,7 @@ from daikin_onecta import (
     ScheduleValidationError,
     ScheduleValidationReason,
 )
-from daikin_onecta.models import ManagementPoint, ScheduleState
+from daikin_onecta.models import ManagementPoint, Schedule, ScheduleState
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -152,6 +152,31 @@ def test_incomplete_mode() -> None:
     assert error.schedule_id == "1"
 
 
+def test_advertised_schedule_without_definition() -> None:
+    """Refuse a replacement when the cloud advertises an ID without a definition.
+
+    Daikin replaces the whole mode, so sending only the defined schedule
+    could delete the advertised one the caller never saw.
+    """
+    schedule = Schedule.from_dict(
+        {
+            "modes": {
+                "heating": {
+                    "currentSchedule": {"value": "0", "values": ["0", "1"]},
+                    "schedules": {"0": {"actions": {}}},
+                }
+            }
+        }
+    )
+    schedule_mode = schedule.modes["heating"]
+
+    with pytest.raises(ScheduleValidationError) as err:
+        schedule_mode.validate_replacement("heating", {"0": {"actions": {}}})
+
+    assert err.value.reason is ScheduleValidationReason.UNAVAILABLE
+    assert (err.value.mode, err.value.schedule_id) == ("heating", "1")
+
+
 def test_read_only_schedule_must_be_unchanged() -> None:
     """Refuse a change to a schedule that Daikin marks read-only."""
     state = _state("gas", "climateControl")
@@ -202,6 +227,20 @@ def test_apply_replacement_updates_a_copy() -> None:
 
     assert state.schedule_data["heating"] == expected
     assert not state.apply_replacement("cooling", schedules)
+
+
+def test_apply_replacement_updates_selection_names() -> None:
+    """Keep the selection names in step with a replaced definition."""
+    state = _state("mc80z", "climateControl")
+    schedules = state.schedule_data["any"]
+    schedules["0"]["name"] = {"value": "New", "settable": True, "maxLength": 32}
+
+    assert state.apply_replacement("any", schedules)
+
+    assert state.schedule_data["any"]["0"]["name"]["value"] == "New"
+    selection = next(item for item in state.selections if item.mode == "any")
+    assert selection.options[0].id == "0"
+    assert selection.options[0].name == "New"
 
 
 def test_apply_replacement_without_schedule() -> None:

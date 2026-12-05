@@ -53,21 +53,18 @@ schedules before sending them, and apply them to the cached state afterwards:
 ```python
 state = point.schedule_state
 schedules = state.schedule_data  # a copy, keyed by mode then schedule ID
-schedules["heating"]["0"]["actions"] = {
-    "monday": {"07:00:00": {"domesticHotWaterTemperature": 50}}
-}
+schedules["heating"]["0"]["actions"] = {"monday": {"07:00:00": {"domesticHotWaterTemperature": 50}}}
 
 state.validate_replacement(schedules)  # raises ScheduleValidationError
 for mode, mode_schedules in schedules.items():
-    await client.schedule(gateway_id, point.embedded_id).replace_schedules(
-        mode, mode_schedules
-    )
+    await client.schedule(gateway_id, point.embedded_id).replace_schedules(mode, mode_schedules)
     state.apply_replacement(mode, mode_schedules)
 ```
 
 `ScheduleValidationError.reason` says why the data was refused:
 
-- `UNAVAILABLE`: the point has no schedule, or it cannot be changed;
+- `UNAVAILABLE`: the point has no schedule, it cannot be changed, or the cloud
+  advertises a schedule ID without a definition, which a replacement would delete;
 - `INVALID`: an unknown mode or schedule ID, a schedule without `actions`, or
   malformed actions;
 - `INCOMPLETE`: a schedule of the mode is missing, which Daikin would delete;

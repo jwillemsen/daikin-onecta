@@ -13,7 +13,7 @@ class ScheduleValidationReason(StrEnum):
     """Why a schedule replacement was refused before it was sent."""
 
     UNAVAILABLE = "unavailable"
-    """The management point has no schedule, or it cannot be changed."""
+    """No schedule, it cannot be changed, or the cloud lacks a definition."""
     INVALID = "invalid"
     """An unknown mode or schedule ID, or malformed schedule data."""
     INCOMPLETE = "incomplete"
