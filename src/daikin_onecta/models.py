@@ -183,6 +183,9 @@ class ScheduleMode(OnectaModel):
     enabled: Characteristic[bool] | None = None
     schedules: dict[str, ScheduleDefinition] = field(default_factory=dict)
     raw_schedules: dict[str, Any] = field(default_factory=dict, repr=False)
+    # Action types a schedule of this mode may set, from meta.actionTypes.
+    # None when the cloud does not report them.
+    action_types: list[str] | None = None
 
     class Config(OnectaModel.Config):
         """Mashumaro configuration."""
@@ -243,9 +246,13 @@ class Schedule(OnectaModel):
 
             current = dict(current)
             current["values"] = [schedule_id for schedule_id in available if isinstance(schedule_id, str)]
-            mode = {"currentSchedule": current}
+            mode: dict[str, Any] = {"currentSchedule": current}
             if isinstance(enabled := mode_data.get("enabled"), dict) and isinstance(enabled.get("value"), bool):
                 mode["enabled"] = enabled
+            meta = mode_data.get("meta")
+            action_types = meta.get("actionTypes") if isinstance(meta, dict) else mode_data.get("action_types")
+            if isinstance(action_types, dict | list):
+                mode["action_types"] = [action_type for action_type in action_types if isinstance(action_type, str)]
             if isinstance(schedules := mode_data.get("schedules"), dict):
                 # Keep the complete API schedule definitions for callers that
                 # need to export, edit, and replace schedules. The typed view
