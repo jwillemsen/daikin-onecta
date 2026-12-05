@@ -13,6 +13,7 @@ from daikin_onecta import (
     ScheduleClient,
     ScheduleValidationError,
     ScheduleValidationReason,
+    models,
 )
 from daikin_onecta.models import ManagementPoint, Schedule, ScheduleState
 
@@ -231,6 +232,39 @@ def test_read_only_schedule_must_be_unchanged() -> None:
 
     assert error.reason is ScheduleValidationReason.READ_ONLY
     assert error.schedule_id == "2"
+
+
+def test_read_only_flag_as_number_is_a_change() -> None:
+    """Refuse a read-only flag changed from JSON true to 1 before any PUT."""
+    state = _state("gas", "climateControl")
+    schedules = state.schedule_data["heating"]
+    assert schedules["2"]["meta"]["isReadOnly"] is True
+    schedules["2"]["meta"]["isReadOnly"] = 1
+
+    error = _refusal(state, {"heating": schedules})
+
+    assert error.reason is ScheduleValidationReason.READ_ONLY
+    assert error.schedule_id == "2"
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "same"),
+    [
+        ({"a": [1, {"b": True}]}, {"a": [1, {"b": True}]}, True),
+        ({"a": True}, {"a": 1}, False),
+        ({"a": 0}, {"a": False}, False),
+        ({"a": [True]}, {"a": [1]}, False),
+        ({"a": 1}, {"a": 1.0}, True),
+        ({"a": [1]}, {"a": [1, 2]}, False),
+        ({"a": {"b": 1}}, {"a": {"c": 1}}, False),
+        ({"a": [1]}, {"a": {"0": 1}}, False),
+        ({"a": "1"}, {"a": 1}, False),
+        ({"a": None}, {"a": None}, True),
+    ],
+)
+def test_same_json(first: Any, second: Any, same: bool) -> None:
+    """Compare JSON values the way Daikin sees them, booleans apart from numbers."""
+    assert models._same_json(first, second) is same
 
 
 def test_unsupported_action_type() -> None:

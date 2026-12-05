@@ -171,6 +171,23 @@ class ScheduleOption(OnectaModel):
     name: str
 
 
+def _same_json(first: Any, second: Any) -> bool:
+    """Return whether two JSON values are equal, telling booleans from numbers.
+
+    Python treats True as equal to 1, so plain equality would let a changed
+    flag such as meta.isReadOnly pass as unchanged.
+    """
+    if isinstance(first, bool) or isinstance(second, bool):
+        return type(first) is type(second) and first == second
+    if isinstance(first, Mapping) and isinstance(second, Mapping):
+        return first.keys() == second.keys() and all(_same_json(first[key], second[key]) for key in first)
+    if isinstance(first, list | tuple) and isinstance(second, list | tuple):
+        return len(first) == len(second) and all(_same_json(a, b) for a, b in zip(first, second, strict=True))
+    if isinstance(first, Mapping | list | tuple) or isinstance(second, Mapping | list | tuple):
+        return False
+    return bool(first == second)
+
+
 def _typed_schedule_definitions(schedules: Mapping[Any, Any]) -> dict[str, dict[str, Any]]:
     """Return the typed view of raw schedule definitions, keyed by schedule ID."""
     typed_schedules: dict[str, dict[str, Any]] = {}
@@ -246,7 +263,7 @@ class ScheduleMode(OnectaModel):
         for schedule_id, definition in self.schedules.items():
             if schedule_id not in schedules:
                 raise ScheduleValidationError(ScheduleValidationReason.INCOMPLETE, mode=mode, schedule_id=schedule_id)
-            if definition.read_only and schedules[schedule_id] != self.raw_schedules.get(schedule_id):
+            if definition.read_only and not _same_json(schedules[schedule_id], self.raw_schedules.get(schedule_id)):
                 raise ScheduleValidationError(ScheduleValidationReason.READ_ONLY, mode=mode, schedule_id=schedule_id)
         for schedule_id, definition in schedules.items():
             self._validate_actions(mode, schedule_id, definition.get("actions"))
