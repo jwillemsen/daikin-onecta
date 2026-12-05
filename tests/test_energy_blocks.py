@@ -136,3 +136,39 @@ def test_day_blocks_unavailable(day: list[Any] | None, week: list[Any], now: dat
 def test_day_blocks_without_reported_blocks() -> None:
     """A day array without values gives an empty list."""
     assert _energy([None] * 24, THIS_WEEK_MONDAY).day_blocks("electrical", "heating", MONDAY_AFTERNOON) == []
+
+
+def test_gateway_updated_at() -> None:
+    """The update time comes from the timestamp, then lastUpdateReceived."""
+    utc = ZoneInfo("UTC")
+    device = _load_devices("altherma3m.json")[0]
+    assert device.updated_at == datetime(2024, 3, 25, 14, 4, 37, 504000, tzinfo=utc)
+
+    device.timestamp = None
+    device.last_update_received = "2024-03-25T15:00:00Z"
+    assert device.updated_at == datetime(2024, 3, 25, 15, tzinfo=utc)
+
+    device.timestamp = "not a time"
+    device.last_update_received = "2024-03-25T15:00:00"
+    assert device.updated_at is None
+
+    device.last_update_received = None
+    assert device.updated_at is None
+
+
+@pytest.mark.parametrize(
+    ("observed_at", "expected"),
+    [
+        pytest.param(datetime(2026, 11, 30, 13, 0, tzinfo=ZoneInfo("UTC")), date(2026, 11, 30), id="same_day"),
+        pytest.param(datetime(2026, 11, 23, 13, 0, tzinfo=ZoneInfo("UTC")), None, id="one_week_old"),
+        # 23:30 UTC on Sunday is already Monday in Amsterdam.
+        pytest.param(datetime(2026, 11, 29, 23, 30, tzinfo=ZoneInfo("UTC")), date(2026, 11, 30), id="local_day"),
+    ],
+)
+def test_current_day_rejects_data_not_updated_today(observed_at: datetime, expected: date | None) -> None:
+    """Data that is whole weeks old is rejected when the update time is known."""
+    energy = _energy([1] * 24, THIS_WEEK_MONDAY)
+
+    assert energy.current_day("electrical", "heating", MONDAY_AFTERNOON, observed_at=observed_at) == expected
+    blocks = energy.day_blocks("electrical", "heating", MONDAY_AFTERNOON, observed_at=observed_at)
+    assert (blocks is None) == (expected is None)

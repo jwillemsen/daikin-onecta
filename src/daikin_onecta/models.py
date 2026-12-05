@@ -998,7 +998,9 @@ class EnergyData:
             values_to_sum = normalized[12:]
         return round(sum(values_to_sum), 3)
 
-    def current_day(self, source: str, purpose: str, now: datetime) -> date | None:
+    def current_day(
+        self, source: str, purpose: str, now: datetime, *, observed_at: datetime | None = None
+    ) -> date | None:
         """Return the local day that the second half of the day array describes.
 
         ``now`` must be in the installation's time zone, see
@@ -1007,10 +1009,18 @@ class EnergyData:
         unknown until ``ENERGY_DAY_ROLLOVER_SETTLED``. After that, the last day
         reported in the weekly array must be today; otherwise the data is stale,
         for example because the gateway stopped reporting, and None is returned.
+
+        The weekly array cannot tell this week from a week that is a whole
+        number of weeks ago. Pass ``observed_at``, for example
+        ``GatewayDevice.updated_at``, to also return None when the data was not
+        updated on the local day of ``now``. Without it, data that is exactly
+        whole weeks old is dated as today.
         """
         if now.time() < ENERGY_DAY_ROLLOVER_SETTLED:
             return None
         today = now.date()
+        if observed_at is not None and observed_at.astimezone(now.tzinfo).date() != today:
+            return None
         week = self.values(source, purpose, "week")
         if week is not None:
             if len(week) != 14:
@@ -1021,18 +1031,21 @@ class EnergyData:
                 return None
         return today
 
-    def day_blocks(self, source: str, purpose: str, now: datetime) -> list[EnergyBlock] | None:
+    def day_blocks(
+        self, source: str, purpose: str, now: datetime, *, observed_at: datetime | None = None
+    ) -> list[EnergyBlock] | None:
         """Return the reported two-hour blocks of yesterday and today.
 
         Each block starts at its local wall-clock time in the time zone of
         ``now``, which must be the installation's time zone. Blocks Daikin has
         not reported yet are left out. Returns None when the series has no day
-        array or when ``current_day`` cannot tell which day it describes.
+        array or when ``current_day`` cannot tell which day it describes; pass
+        ``observed_at`` as described there.
         """
         values = self.values(source, purpose, "day")
         if values is None or len(values) != 2 * ENERGY_BLOCKS_PER_DAY:
             return None
-        if (today := self.current_day(source, purpose, now)) is None:
+        if (today := self.current_day(source, purpose, now, observed_at=observed_at)) is None:
             return None
         yesterday = today - timedelta(days=1)
         return [
@@ -1268,6 +1281,20 @@ class GatewayDevice(OnectaModel):
         gateway = self.gateway_management_point
         mac_address = gateway.characteristic("macAddress") if gateway is not None else None
         return mac_address.value if mac_address is not None else None
+
+    @property
+    def updated_at(self) -> datetime | None:
+        """Return when the cloud last received data from the gateway, if reported."""
+        for value in (self.timestamp, self.last_update_received):
+            if not value:
+                continue
+            try:
+                updated_at = datetime.fromisoformat(value)
+            except ValueError:
+                continue
+            if updated_at.tzinfo is not None:
+                return updated_at
+        return None
 
     @property
     def time_zone(self) -> str | None:
