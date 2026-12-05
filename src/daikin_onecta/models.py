@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
+from datetime import date, datetime, time, timedelta
 from typing import Any
 
 from mashumaro import DataClassDictMixin
@@ -11,6 +12,12 @@ from mashumaro.config import BaseConfig
 
 _LOGGER = logging.getLogger(__name__)
 _WARNED_MALFORMED_FIXED_MODES: set[tuple[str, str, str]] = set()
+
+ENERGY_BLOCKS_PER_DAY = 12
+ENERGY_BLOCK_HOURS = 2
+# Daikin rolls its energy day over between about 00:30 and 01:30 local time,
+# so before this time it is unknown whether the arrays describe yesterday.
+ENERGY_DAY_ROLLOVER_SETTLED = time(3)
 
 
 class OnectaModel(DataClassDictMixin):
@@ -991,6 +998,77 @@ class EnergyData:
             values_to_sum = normalized[12:]
         return round(sum(values_to_sum), 3)
 
+    def current_day(
+        self, source: str, purpose: str, now: datetime, *, observed_at: datetime | None = None
+    ) -> date | None:
+        """Return the local day that the second half of the day array describes.
+
+        ``now`` must be in the installation's time zone, see
+        ``GatewayDevice.time_zone``. Daikin publishes the 22:00-24:00 block only
+        after its own day rollover, some time after midnight, so the day is
+        unknown until ``ENERGY_DAY_ROLLOVER_SETTLED``. After that, the last day
+        reported in the weekly array must be today; otherwise the data is stale,
+        for example because the gateway stopped reporting, and None is returned.
+
+        The weekly array cannot tell this week from a week that is a whole
+        number of weeks ago. Pass ``observed_at``, for example
+        ``GatewayDevice.updated_at``, to also return None when the data was not
+        updated on the local day of ``now``. Without it, data that is exactly
+        whole weeks old is dated as today.
+        """
+        if now.time() < ENERGY_DAY_ROLLOVER_SETTLED:
+            return None
+        today = now.date()
+        if observed_at is not None and observed_at.astimezone(now.tzinfo).date() != today:
+            return None
+        week = self.values(source, purpose, "week")
+        if week is not None:
+            if len(week) != 14:
+                return None
+            # The second half is this week, Monday first, with null future days.
+            reported = [index for index, value in enumerate(week[7:]) if value is not None]
+            if not reported or reported[-1] != today.weekday():
+                return None
+        return today
+
+    def day_blocks(
+        self, source: str, purpose: str, now: datetime, *, observed_at: datetime | None = None
+    ) -> list[EnergyBlock] | None:
+        """Return the reported two-hour blocks of yesterday and today.
+
+        Each block starts at its local wall-clock time in the time zone of
+        ``now``, which must be the installation's time zone. Blocks Daikin has
+        not reported yet are left out. Returns None when the series has no day
+        array or when ``current_day`` cannot tell which day it describes; pass
+        ``observed_at`` as described there.
+        """
+        values = self.values(source, purpose, "day")
+        if values is None or len(values) != 2 * ENERGY_BLOCKS_PER_DAY:
+            return None
+        if (today := self.current_day(source, purpose, now, observed_at=observed_at)) is None:
+            return None
+        yesterday = today - timedelta(days=1)
+        return [
+            EnergyBlock(
+                start=datetime.combine(
+                    yesterday if index < ENERGY_BLOCKS_PER_DAY else today,
+                    time((index % ENERGY_BLOCKS_PER_DAY) * ENERGY_BLOCK_HOURS),
+                    tzinfo=now.tzinfo,
+                ),
+                value=float(value),
+            )
+            for index, value in enumerate(values)
+            if value is not None
+        ]
+
+
+@dataclass(frozen=True, slots=True)
+class EnergyBlock:
+    """Energy reported for one two-hour block of the installation's local day."""
+
+    start: datetime
+    value: float
+
 
 @dataclass(frozen=True, slots=True)
 class EnergyAggregate:
@@ -1203,6 +1281,29 @@ class GatewayDevice(OnectaModel):
         gateway = self.gateway_management_point
         mac_address = gateway.characteristic("macAddress") if gateway is not None else None
         return mac_address.value if mac_address is not None else None
+
+    @property
+    def updated_at(self) -> datetime | None:
+        """Return when the cloud last received data from the gateway, if reported."""
+        for value in (self.timestamp, self.last_update_received):
+            if not value:
+                continue
+            try:
+                updated_at = datetime.fromisoformat(value)
+            except ValueError:
+                continue
+            if updated_at.tzinfo is not None:
+                return updated_at
+        return None
+
+    @property
+    def time_zone(self) -> str | None:
+        """Return the IANA time zone of the installation, when provided by the cloud."""
+        gateway = self.gateway_management_point
+        time_zone = gateway.characteristic("timeZone") if gateway is not None else None
+        if time_zone is None or not isinstance(time_zone.value, str) or not time_zone.value:
+            return None
+        return time_zone.value
 
     @property
     def available(self) -> bool:
