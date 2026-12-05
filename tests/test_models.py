@@ -954,3 +954,28 @@ def test_schedule_action_types_from_fixtures() -> None:
     )
     assert point.schedule is not None
     assert point.schedule.value.modes["heating"].action_types == ["domesticHotWaterTemperature"]
+
+
+def test_schedule_definition_read_only_follows_meta() -> None:
+    """Mark a schedule read-only from meta.isReadOnly, not from its settable flag."""
+    schedule = Schedule.from_dict(
+        {
+            "modes": {
+                "heating": {
+                    "currentSchedule": {"value": "0", "values": ["0", "1", "2"]},
+                    "schedules": {
+                        "0": {"settable": False, "meta": {"isReadOnly": False}},
+                        "1": {"meta": {"isReadOnly": True}},
+                        "2": {"meta": "invalid"},
+                    },
+                }
+            }
+        }
+    )
+
+    schedules = schedule.modes["heating"].schedules
+    assert [schedules[schedule_id].read_only for schedule_id in ("0", "1", "2")] == [False, True, False]
+    assert schedules["0"].settable is False
+
+    restored = Schedule.from_dict(schedule.to_dict()).modes["heating"].schedules
+    assert [restored[schedule_id].read_only for schedule_id in ("0", "1", "2")] == [False, True, False]

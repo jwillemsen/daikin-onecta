@@ -173,6 +173,8 @@ class ScheduleDefinition(OnectaModel):
 
     name: Characteristic[str] | None = None
     settable: bool = False
+    # Daikin marks schedules that cannot be changed with meta.isReadOnly.
+    read_only: bool = False
 
 
 @dataclass(slots=True)
@@ -264,6 +266,13 @@ class Schedule(OnectaModel):
                     if not isinstance(schedule_id, str) or not isinstance(schedule_data, dict):
                         continue
                     schedule: dict[str, Any] = {"settable": bool(schedule_data.get("settable", False))}
+                    schedule_meta = schedule_data.get("meta")
+                    read_only = (
+                        schedule_meta.get("isReadOnly")
+                        if isinstance(schedule_meta, dict)
+                        else schedule_data.get("read_only")
+                    )
+                    schedule["read_only"] = read_only is True
                     schedule_name = schedule_data.get("name")
                     if isinstance(schedule_name, dict) and isinstance(schedule_name.get("value"), str):
                         schedule["name"] = schedule_name
