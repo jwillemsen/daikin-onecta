@@ -225,9 +225,11 @@ class ScheduleMode(OnectaModel):
         actions, and when the mode lists its action types each action may only
         set those. Raises ScheduleValidationError otherwise.
         """
-        # Daikin replaces the whole mode, so every advertised schedule needs a
-        # definition the caller could have passed back.
-        advertised = self.current_schedule.values or [] if self.current_schedule is not None else []
+        # Daikin replaces the whole mode, so every advertised schedule, and the
+        # active one, needs a definition the caller could have passed back.
+        advertised: list[str] = []
+        if self.current_schedule is not None:
+            advertised = [*(self.current_schedule.values or []), self.current_schedule.value]
         for schedule_id in advertised:
             if schedule_id not in self.schedules:
                 raise ScheduleValidationError(ScheduleValidationReason.UNAVAILABLE, mode=mode, schedule_id=schedule_id)
@@ -387,7 +389,16 @@ class Schedule(OnectaModel):
         schedule_mode = self.modes.get(mode)
         if schedule_mode is None:
             return False
-        schedule_mode.raw_schedules = deepcopy(dict(schedules))
+        # Daikin's documented payload can carry only the actions, so a field
+        # the payload leaves out, such as the name, keeps its cached value.
+        cached = schedule_mode.raw_schedules
+        schedule_mode.raw_schedules = {
+            schedule_id: {
+                **(deepcopy(cached[schedule_id]) if isinstance(cached.get(schedule_id), Mapping) else {}),
+                **deepcopy(dict(definition)),
+            }
+            for schedule_id, definition in schedules.items()
+        }
         # Keep the typed view, and so the selection names, in step with the
         # replaced definitions.
         schedule_mode.schedules = {

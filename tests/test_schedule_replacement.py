@@ -177,6 +177,26 @@ def test_advertised_schedule_without_definition() -> None:
     assert (err.value.mode, err.value.schedule_id) == ("heating", "1")
 
 
+def test_active_schedule_without_definition() -> None:
+    """Refuse a replacement when the active schedule has no definition."""
+    schedule = Schedule.from_dict(
+        {
+            "modes": {
+                "heating": {
+                    "currentSchedule": {"value": "1", "values": ["0"]},
+                    "schedules": {"0": {"actions": {}}},
+                }
+            }
+        }
+    )
+
+    with pytest.raises(ScheduleValidationError) as err:
+        schedule.modes["heating"].validate_replacement("heating", {"0": {"actions": {}}})
+
+    assert err.value.reason is ScheduleValidationReason.UNAVAILABLE
+    assert (err.value.mode, err.value.schedule_id) == ("heating", "1")
+
+
 def test_read_only_schedule_must_be_unchanged() -> None:
     """Refuse a change to a schedule that Daikin marks read-only."""
     state = _state("gas", "climateControl")
@@ -241,6 +261,36 @@ def test_apply_replacement_updates_selection_names() -> None:
     selection = next(item for item in state.selections if item.mode == "any")
     assert selection.options[0].id == "0"
     assert selection.options[0].name == "New"
+
+
+def test_apply_actions_only_replacement_keeps_cached_fields() -> None:
+    """Keep the cached name when Daikin's actions-only payload is applied."""
+    schedule = Schedule.from_dict(
+        {
+            "modes": {
+                "heating": {
+                    "currentSchedule": {"value": "0", "values": ["0"]},
+                    "schedules": {
+                        "0": {
+                            "name": {"value": "Weekday", "settable": True},
+                            "meta": {"isReadOnly": False},
+                            "actions": {"monday": {"07:00:00": {"roomTemperature": 20}}},
+                        }
+                    },
+                }
+            }
+        }
+    )
+    replacement = {"0": {"actions": {}}}
+    schedule.validate_replacement({"heating": replacement})
+
+    assert schedule.apply_replacement("heating", replacement)
+
+    definition = schedule.modes["heating"].raw_schedules["0"]
+    assert definition["actions"] == {}
+    assert definition["name"] == {"value": "Weekday", "settable": True}
+    assert definition["meta"] == {"isReadOnly": False}
+    assert schedule.selections[0].options[0].name == "Weekday"
 
 
 def test_apply_replacement_without_schedule() -> None:
