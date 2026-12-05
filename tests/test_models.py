@@ -914,3 +914,68 @@ def test_air_purification_view_without_optional_capabilities() -> None:
     unsupported = load_devices("homehub.json")[0].management_points[0]
     assert unsupported.air_purification is None
     assert AirPurification(unsupported).modes == []
+
+
+def test_schedule_mode_exposes_action_types() -> None:
+    """Expose the action types a schedule mode accepts, and keep them on a round trip."""
+    schedule = Schedule.from_dict(
+        {
+            "modes": {
+                "any": {
+                    "currentSchedule": {"value": "0", "values": ["0"]},
+                    "meta": {"actionTypes": {"fanSpeed": {}, "airPurificationMode": {}, 1: {}}},
+                    "schedules": {"0": {"actions": {}}},
+                },
+                "heating": {
+                    "currentSchedule": {"value": "0", "values": ["0"]},
+                    "meta": {"actionTypes": "invalid"},
+                },
+                "cooling": {"currentSchedule": {"value": "0", "values": ["0"]}},
+            }
+        }
+    )
+
+    assert schedule.modes["any"].action_types == ["fanSpeed", "airPurificationMode"]
+    assert schedule.modes["heating"].action_types is None
+    assert schedule.modes["cooling"].action_types is None
+
+    restored = Schedule.from_dict(schedule.to_dict())
+    assert restored.modes["any"].action_types == ["fanSpeed", "airPurificationMode"]
+    assert restored.modes["cooling"].action_types is None
+
+
+def test_schedule_action_types_from_fixtures() -> None:
+    """Read the action types of a domestic hot water tank schedule."""
+    point = next(
+        point
+        for device in load_devices("altherma_schedule.json")
+        for point in device.management_points
+        if point.management_point_type == "domesticHotWaterTank" and point.schedule is not None
+    )
+    assert point.schedule is not None
+    assert point.schedule.value.modes["heating"].action_types == ["domesticHotWaterTemperature"]
+
+
+def test_schedule_definition_read_only_follows_meta() -> None:
+    """Mark a schedule read-only from meta.isReadOnly, not from its settable flag."""
+    schedule = Schedule.from_dict(
+        {
+            "modes": {
+                "heating": {
+                    "currentSchedule": {"value": "0", "values": ["0", "1", "2"]},
+                    "schedules": {
+                        "0": {"settable": False, "meta": {"isReadOnly": False}},
+                        "1": {"meta": {"isReadOnly": True}},
+                        "2": {"meta": "invalid"},
+                    },
+                }
+            }
+        }
+    )
+
+    schedules = schedule.modes["heating"].schedules
+    assert [schedules[schedule_id].read_only for schedule_id in ("0", "1", "2")] == [False, True, False]
+    assert schedules["0"].settable is False
+
+    restored = Schedule.from_dict(schedule.to_dict()).modes["heating"].schedules
+    assert [restored[schedule_id].read_only for schedule_id in ("0", "1", "2")] == [False, True, False]
