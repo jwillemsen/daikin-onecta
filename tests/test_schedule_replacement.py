@@ -197,6 +197,29 @@ def test_active_schedule_without_definition() -> None:
     assert (err.value.mode, err.value.schedule_id) == ("heating", "1")
 
 
+def test_raw_schedule_without_usable_definition() -> None:
+    """Refuse a replacement when a raw schedule entry has no usable definition."""
+    schedule = Schedule.from_dict(
+        {
+            "modes": {
+                "heating": {
+                    "currentSchedule": {"value": "0", "values": ["0"]},
+                    "schedules": {"0": {"actions": {}}, "1": None},
+                }
+            }
+        }
+    )
+    schedule_mode = schedule.modes["heating"]
+    assert "1" in schedule_mode.raw_schedules
+    assert "1" not in schedule_mode.schedules
+
+    with pytest.raises(ScheduleValidationError) as err:
+        schedule_mode.validate_replacement("heating", {"0": {"actions": {}}})
+
+    assert err.value.reason is ScheduleValidationReason.UNAVAILABLE
+    assert (err.value.mode, err.value.schedule_id) == ("heating", "1")
+
+
 def test_read_only_schedule_must_be_unchanged() -> None:
     """Refuse a change to a schedule that Daikin marks read-only."""
     state = _state("gas", "climateControl")

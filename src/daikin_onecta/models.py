@@ -225,14 +225,17 @@ class ScheduleMode(OnectaModel):
         actions, and when the mode lists its action types each action may only
         set those. Raises ScheduleValidationError otherwise.
         """
-        # Daikin replaces the whole mode, so every advertised schedule, and the
-        # active one, needs a definition the caller could have passed back.
-        advertised: list[str] = []
+        # Daikin replaces the whole mode, so every schedule ID the cloud knows,
+        # whether advertised, active or in the raw definitions, needs a usable
+        # definition the caller could have passed back.
+        known_ids: list[Any] = [*self.raw_schedules]
         if self.current_schedule is not None:
-            advertised = [*(self.current_schedule.values or []), self.current_schedule.value]
-        for schedule_id in advertised:
+            known_ids += [*(self.current_schedule.values or []), self.current_schedule.value]
+        for schedule_id in known_ids:
             if schedule_id not in self.schedules:
-                raise ScheduleValidationError(ScheduleValidationReason.UNAVAILABLE, mode=mode, schedule_id=schedule_id)
+                raise ScheduleValidationError(
+                    ScheduleValidationReason.UNAVAILABLE, mode=mode, schedule_id=str(schedule_id)
+                )
         if not isinstance(schedules, Mapping) or any(
             not isinstance(definition, Mapping) for definition in schedules.values()
         ):
